@@ -1,24 +1,18 @@
 {
-  "version": [
-    200,
-    {
-      "service": "sourceproof",
-      "version": "0.1.2"
-    }
-  ],
+  "version": "0.2.0",
   "health": [
     200,
     {
       "status": "ok",
       "service": "sourceproof",
-      "version": "0.1.2"
+      "version": "0.2.0"
     }
   ],
   "verification": [
     200,
     {
       "service": "SourceProof",
-      "version": "0.1.2",
+      "version": "0.2.0",
       "claim": "Pocket Network is an open network for data services for AI agents",
       "verdict": "supported",
       "confidence": 0.8,
@@ -46,7 +40,7 @@
       ],
       "source_errors": [],
       "retrieved_at": "2026-11-25T03:57:41Z",
-      "method": "keyword support: the share of the claim’s words found in each source, with citation snippets; this does not establish that a claim is true"
+      "method": "deterministic sentence-level semantic matching with contradiction and source-authority checks; this does not establish that a claim is true"
     }
   ]
 }

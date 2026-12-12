@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "SourceProof",
-    "version": "0.1.2",
-    "description": "Checks how well supplied web pages support a claim, using keyword matching, and returns citation snippets and a machine-readable verdict. The verdict measures how much of the claim's wording appears in the sources. It does not establish that the claim is true. Sources must be http or https URLs on ports 80 or 443, and are fetched in parallel under one 8 second deadline. A failing source is reported in source_errors with a 200, never a 5xx."
+    "version": "0.2.0",
+    "description": "Checks how well supplied web pages support a claim, using deterministic sentence-level semantic matching, contradiction checks, and source-authority tiers, and returns citation snippets and a machine-readable verdict. The verdict is evidence triage, not proof of truth; it reports the best passage and local contradictions. It does not establish that the claim is true. Sources must be http or https URLs on ports 80 or 443, and are fetched in parallel under one 8 second deadline. A failing source is reported in source_errors with a 200, never a 5xx."
   },
   "servers": [
     {
@@ -128,7 +128,7 @@
             }
           }
         },
-        "description": "Keyword-based support check, not fact-checking. Request bodies may use Content-Length or chunked transfer encoding. Source URLs must use ports 80 or 443, including after redirects."
+        "description": "Deterministic sentence-level semantic support check with hard-term and local contradiction checks; not fact-checking. Request bodies may use Content-Length or chunked transfer encoding. Source URLs must use ports 80 or 443, including after redirects."
       }
     }
   },
@@ -156,6 +156,13 @@
               "format": "uri"
             },
             "description": "HTTP(S) pages to inspect."
+          },
+          "issuer_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional issuer domains treated as primary sources."
           }
         }
       },
@@ -195,7 +202,65 @@
           "evidence": {
             "type": "array",
             "items": {
-              "type": "object"
+              "type": "object",
+              "required": [
+                "url",
+                "title",
+                "verdict",
+                "matched_terms",
+                "coverage",
+                "quote",
+                "retrieved_at",
+                "source_tier",
+                "authority"
+              ],
+              "properties": {
+                "url": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "verdict": {
+                  "type": "string",
+                  "enum": [
+                    "supports",
+                    "contradicts",
+                    "unclear"
+                  ]
+                },
+                "matched_terms": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "coverage": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "quote": {
+                  "type": "string"
+                },
+                "retrieved_at": {
+                  "type": "string"
+                },
+                "source_tier": {
+                  "type": "integer",
+                  "enum": [
+                    1,
+                    2,
+                    3
+                  ]
+                },
+                "authority": {
+                  "type": "string"
+                },
+                "contradiction": {
+                  "type": "object"
+                }
+              }
             }
           },
           "source_errors": {
@@ -227,6 +292,24 @@
           },
           "method": {
             "type": "string"
+          },
+          "primary_sources": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "verdict_basis": {
+            "type": "string",
+            "enum": [
+              "primary",
+              "secondary",
+              "other"
+            ]
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         }
       },
