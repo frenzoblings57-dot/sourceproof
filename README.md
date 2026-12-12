@@ -2,7 +2,7 @@
 
 SourceProof checks how well supplied webpages support a claim. It returns a support verdict, citation snippets, source timestamps, and any failed sources, so AI agents can see what the sources say before using a claim.
 
-**What the verdict means.** The check is keyword-based. `supported` means at least 60% of the claim's words appear on a page and no negation phrase was found. It does not establish that a claim is true, and a false claim that reuses the right words can still score `supported`. Treat the citations as the evidence and the verdict as a hint.
+**What the verdict means.** The check scores the best sentence-level passage using normalized terms, rare-term weighting, ordered proximity, and exact hard terms such as numbers, dates, IDs, and proper names. It also checks local value, status, and negation contradictions. It does not establish that a claim is true; treat the citations and quoted passage as the evidence and the verdict as a hint.
 
 Built for Pocket Network agent services. Proposed Beta/TestNet service ID: `sourceproof`.
 
@@ -33,7 +33,7 @@ Response:
 ```json
 {
   "service": "SourceProof",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "claim": "Pocket Network is an open network for data services for AI agents",
   "verdict": "supported",
   "confidence": 0.8,
@@ -50,11 +50,13 @@ Response:
   ],
   "source_errors": [],
   "retrieved_at": "2026-11-23T10:58:47Z",
-  "method": "keyword coverage with citation snippets; not a substitute for human review"
+  "method": "deterministic sentence-level semantic matching with contradiction and source-authority checks; this does not establish that a claim is true"
 }
 ```
 
 ### Verdicts
+
+Each evidence item includes `source_tier` (1 primary, 2 established secondary, 3 other) and `authority`. Responses include `primary_sources`, `verdict_basis`, and any lower-tier `conflicts`. An optional `issuer_domains` request array marks the named issuer domains as primary.
 
 |Verdict |Meaning |
 |---|---|
@@ -112,10 +114,10 @@ The repository also includes [`pocket-ready-proof.json`](./pocket-ready-proof.js
 ## Production
 
 ```shell
-docker build -t sourceproof:0.1.2 .
+docker build -t sourceproof:0.2.0 .
 docker run --rm -p 8080:8080 \
   -e SOURCEPROOF_BLOCKED_IPS="<this server's public IP>" \
-  sourceproof:0.1.2
+  sourceproof:0.2.0
 ```
 
 Settings (environment variables):
@@ -139,7 +141,7 @@ SourceProof is designed to run as a stateless REST backend behind Pocket’s HA 
 
 ## Limitations
 
-The MVP uses transparent keyword coverage and negation markers rather than an opaque LLM judgment. It is an evidence-triage and citation tool, not a legal, medical, compliance, or final editorial determination. Agents should inspect the returned evidence before taking high-impact action.
+The MVP uses transparent deterministic semantic matching, hard-term checks, local contradiction markers, and source tiers rather than an opaque LLM judgment. It is an evidence-triage and citation tool, not a legal, medical, compliance, or final editorial determination. Agents should inspect the returned evidence before taking high-impact action.
 
 ## License
 

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""SourceProof: keyword-based support checking of claims against supplied webpages, with citations."""
+"""SourceProof: deterministic semantic evidence checking with citations.
+
+This is evidence triage, not proof of truth: it scores the best source passage,
+checks local contradictions, and prefers primary sources.
+"""
 from __future__ import annotations
 
 import http.client
@@ -27,8 +31,8 @@ from urllib.request import (
     build_opener,
 )
 
-VERSION = "0.1.2"
-USER_AGENT = "SourceProof/0.1.2 (+https://github.com/frenzoblings57-dot/sourceproof)"
+VERSION = "0.2.0"
+USER_AGENT = "SourceProof/0.2.0 (+https://github.com/frenzoblings57-dot/sourceproof)"
 MAX_URLS = 10
 MAX_BODY = 2_000_000
 FETCH_TIMEOUT = 8  # per network operation; the request-wide cap is TOTAL_DEADLINE
@@ -39,45 +43,209 @@ MAX_INFLIGHT = int(os.environ.get("SOURCEPROOF_MAX_INFLIGHT", "32"))  # concurre
 MAX_FETCH_THREADS = int(os.environ.get("SOURCEPROOF_MAX_FETCH_THREADS", "64"))  # hard cap on threads touching the network
 ALLOWED_PORTS = {80, 443}  # sources may only use the standard web ports, on every redirect hop too
 
-TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9'-]{1,}")
+TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9'’-]{1,}", re.I)
+WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9'’-]*")
+NUMBER_RE = re.compile(r"(?<![A-Za-z])(?:\$\s*)?(?:\d[\d,]*(?:\.\d+)?|\.\d+)\s*(?:million|billion|thousand|m|bn|k)?(?:\s*%|\b)", re.I)
+DATE_RE = re.compile(r"\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,\s*|\s+)\d{4})\b", re.I)
+ID_RE = re.compile(r"\b(?:NCT\d+|[A-Z]{1,5}[- ]?\d{2,}(?:[- ]?\d+)*|\d{6,})\b", re.I)
+
+SYNONYMS = {
+    "inc": "incorporated", "corp": "corporation", "co": "company",
+    "terminated": "ended", "stopped": "ended", "stop": "end",
+    "recall": "recalled", "inspection": "inspect", "inspected": "inspect",
+    "violation": "violated", "violations": "violated", "filing": "filed",
+    "withdrawn": "withdraw", "rescinded": "rescind", "approved": "approve",
+}
+OPPOSITES = {
+    "active": {"terminated", "ended", "stopped"},
+    "open": {"closed", "shut"},
+    "approved": {"rejected", "withdrawn", "denied"},
+    "compliant": {"violation", "violated", "noncompliant", "non-compliant"},
+    "recalled": {"not recalled", "unrecalled"},
+    "filed": {"withdrawn", "rescinded"},
+    "in compliance": {"in violation", "significant violation"},
+}
+NEGATIONS = {"not", "no", "never", "denied", "withdrawn", "rescinded", "rejected", "without"}
 
 
-class TextExtractor(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.parts: list[str] = []
-        self.title: list[str] = []
-        self._in_script = False
-        self._in_style = False
-        self._in_title = False
+def _stem(word: str) -> str:
+    word = word.lower().replace("’", "'")
+    word = SYNONYMS.get(word, word)
+    for suffix in ("ies", "ing", "ed", "es", "s"):
+        if len(word) > len(suffix) + 3 and word.endswith(suffix):
+            word = word[:-len(suffix)]
+            break
+    return SYNONYMS.get(word, word)
 
-    def handle_starttag(self, tag: str, attrs):
-        tag = tag.lower()
-        if tag in {"script", "style", "noscript", "svg"}:
-            self._in_script = True
-        elif tag == "title":
-            self._in_title = True
 
-    def handle_endtag(self, tag: str):
-        tag = tag.lower()
-        if tag in {"script", "style", "noscript", "svg"}:
-            self._in_script = False
-        elif tag == "title":
-            self._in_title = False
-
-    def handle_data(self, data: str):
-        if self._in_script or self._in_style:
-            return
-        clean = " ".join(data.split())
-        if not clean:
-            return
-        if self._in_title:
-            self.title.append(clean)
-        self.parts.append(clean)
-
+NEGATION_STEMS = {"not", "no", "never", "deni", "withdraw", "rescind", "reject", "without"}
 
 def tokens(text: str) -> set[str]:
-    return set(TOKEN_RE.findall(text.lower()))
+    return {_stem(x) for x in TOKEN_RE.findall(text.lower())}
+
+
+def _number_value(raw: str):
+    value = raw.lower().replace(",", "").replace("$", "").strip()
+    multiplier = 1
+    if value.endswith("million") or value.endswith("m"):
+        multiplier, value = 1_000_000, value.rstrip("million").rstrip("m").strip()
+    elif value.endswith("billion") or value.endswith("bn"):
+        multiplier, value = 1_000_000_000, value.rstrip("billion").rstrip("bn").strip()
+    elif value.endswith("thousand") or value.endswith("k"):
+        multiplier, value = 1_000, value.rstrip("thousand").rstrip("k").strip()
+    try:
+        return str(int(float(value) * multiplier))
+    except ValueError:
+        return re.sub(r"\D", "", value)
+
+
+def _hard_terms(text: str) -> set[str]:
+    hard = {_number_value(x) for x in NUMBER_RE.findall(text)}
+    hard.update(x.upper().replace(" ", "") for x in ID_RE.findall(text))
+    for match in re.findall(r"\bclass\s+([ivx]+|\d+)\b", text, re.I):
+        hard.add("class:" + match.lower())
+    # Capitalized words and all-caps names are hard only when they look like
+    # entities; sentence-initial capitalization is intentionally ignored.
+    for match in re.finditer(r"(?<!^)(?<![.!?]\s)(\b[A-Z][A-Za-z0-9'-]{2,}\b)", text):
+        hard.add(_stem(match.group(1)))
+    for match in re.findall(r"\b[A-Z]{2,}(?:\s+[A-Z]{2,})*\b", text):
+        hard.add(_stem(match))
+    return {x for x in hard if x}
+
+
+def _normal_hard(text: str) -> set[str]:
+    return _hard_terms(text) | {_number_value(x) for x in DATE_RE.findall(text)}
+
+
+def _passages(text: str) -> list[tuple[str, int]]:
+    text = " ".join(text.split())
+    if not text:
+        return []
+    pieces = list(re.finditer(r".*?(?:[.!?](?:\s+|$)|$)", text))
+    sentences = [m.group(0).strip() for m in pieces if m.group(0).strip()]
+    if len(sentences) > 10000:
+        # Keep representative context from both ends; this bounds CPU on a
+        # maximum-size page while avoiding a position-dependent cutoff.
+        sentences = sentences[:5000] + sentences[-5000:]
+    if not sentences:
+        return [(text, 0)]
+    out, offset = [], 0
+    offsets = []
+    for sentence in sentences:
+        pos = text.find(sentence, offset)
+        offsets.append(pos)
+        offset = pos + len(sentence)
+    # Three-sentence windows improve context on ordinary pages. On very long
+    # pages, sentence-level scoring avoids quadratic work while retaining the
+    # same deterministic best-passage behavior and the 2 MB deadline budget.
+    widths = (1,) if len(sentences) > 5000 else (1, 2, 3)
+    for i in range(len(sentences)):
+        for width in widths:
+            if i + width <= len(sentences):
+                value = " ".join(sentences[i:i + width])
+                out.append((value, offsets[i]))
+    return out or [(text, 0)]
+
+
+def _normal_terms(text: str) -> list[str]:
+    return [_stem(x) for x in WORD_RE.findall(text.lower())]
+
+
+def _near_negation(claim_terms: set[str], passage: str) -> bool:
+    words = _normal_terms(passage)
+    keys = {x for x in claim_terms if len(x) > 2}
+    for i, word in enumerate(words):
+        if word in NEGATION_STEMS and any(abs(i - j) <= 5 for j, item in enumerate(words) if item in keys):
+            return True
+    return False
+
+
+def _source_tier(url: str, issuer_domains=None) -> tuple[int, str]:
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    issuer = {str(x).lower().rstrip(".") for x in (issuer_domains or []) if isinstance(x, str)}
+    if host in issuer or any(host.endswith("." + x) for x in issuer):
+        return 1, "issuer primary source"
+    if host == "gov" or host.endswith(".gov") or host.endswith(".mil") or host.endswith(".gov.uk") or host.endswith(".europa.eu"):
+        return 1, "government or regulator"
+    secondary = {"reuters.com", "apnews.com", "bbc.com", "bbc.co.uk", "wikipedia.org", "nature.com"}
+    if host in secondary or any(host.endswith("." + x) for x in secondary):
+        return 2, "established news or reference"
+    return 3, "other source"
+
+
+def evidence_for_claim(claim: str, source: dict, issuer_domains=None) -> dict:
+    text = source.get("text", "")
+    claim_terms = tokens(claim)
+    source_terms = tokens(text)
+    overlap = claim_terms & source_terms
+    coverage = len(overlap) / max(1, len(claim_terms))
+    claim_hard = _normal_hard(claim)
+    passages = _passages(text)
+    passage_terms = [_normal_terms(value) for value, _ in passages]
+    df = {}
+    for terms in passage_terms:
+        for term in set(terms):
+            df[term] = df.get(term, 0) + 1
+    count = max(1, len(passages))
+    best = (0.0, "", 0, set(), [])
+    claim_order = _normal_terms(claim)
+    for (value, position), terms in zip(passages, passage_terms):
+        present = set(terms)
+        matched = set(claim_terms) & present
+        if not matched:
+            continue
+        missing_hard = claim_hard - _normal_hard(value)
+        if missing_hard:
+            hard_penalty = 0.0
+        else:
+            hard_penalty = 0.35 if claim_hard else 0.0
+        weighted = sum((1.0 + max(0.0, 2.0 - (df.get(term, 1) / count))) for term in matched)
+        weighted /= max(1.0, sum((1.0 + max(0.0, 2.0 - (df.get(term, 1) / count))) for term in set(claim_order)))
+        sequence = [t for t in claim_order if t in present]
+        ordered = sum(1 for a, b in zip(sequence, sequence[1:]) if claim_order.index(b) > claim_order.index(a)) / max(1, len(claim_order) - 1)
+        positions = [terms.index(term) for term in sequence]
+        close = 1.0 / (1.0 + max(positions) - min(positions)) if positions else 0.0
+        score = weighted * 0.72 + ordered * 0.18 + close * 0.10 + hard_penalty
+        if score > best[0]:
+            best = (score, value, position, matched, terms)
+    score, quote, position, matched, best_terms = best
+    verdict = "supports" if score >= 0.48 and not (claim_hard - _normal_hard(quote)) else "unclear"
+    contradiction = None
+    if quote:
+        # Local value mismatches: the relevant subject passage contains a
+        # hard value that differs from the claim's hard value.
+        claim_values = _normal_hard(claim)
+        source_values = _normal_hard(quote)
+        differing_claim = claim_values - source_values
+        differing_source = source_values - claim_values
+        if differing_claim and differing_source and (matched & {"recall", "inspect", "inspection", "class", "item", "facility", "trial", "study"} or len(matched) >= 2):
+            contradiction = {"kind": "value_mismatch", "claim_value": sorted(differing_claim)[0], "source_value": sorted(differing_source)[0], "quote": quote[:500]}
+            verdict = "contradicts"
+        else:
+            claim_lower, source_lower = claim.lower(), quote.lower()
+            source_status = set(_normal_terms(quote))
+            for left, opposites in OPPOSITES.items():
+                left_terms = set(_normal_terms(left))
+                claim_has_status = left.lower() in claim_lower or bool(left_terms & set(_normal_terms(claim)))
+                opposite_terms = {_stem(x) for x in opposites}
+                if claim_has_status and (any(x in source_lower for x in opposites) or source_status & opposite_terms):
+                    found = sorted(source_status & opposite_terms)
+                    contradiction = {"kind": "status_mismatch", "claim_value": left, "source_value": found[0] if found else sorted(opposites)[0], "quote": quote[:500]}
+                    verdict = "contradicts"
+                    break
+            if contradiction is None and _near_negation(claim_terms, quote):
+                contradiction = {"kind": "negation", "claim_value": claim, "source_value": "negated", "quote": quote[:500]}
+                verdict = "contradicts"
+    tier, authority = _source_tier(source["url"], issuer_domains)
+    result = {
+        "url": source["url"], "title": source.get("title", ""), "verdict": verdict,
+        "matched_terms": sorted(overlap), "coverage": round(coverage, 3),
+        "quote": quote[:500], "retrieved_at": source.get("retrieved_at"),
+        "source_tier": tier, "authority": authority,
+    }
+    if contradiction:
+        result["contradiction"] = contradiction
+    return result
 
 
 class RequestError(ValueError):
@@ -419,36 +587,6 @@ def error_info(exc: BaseException) -> tuple[str, str]:
     return code, ERROR_MESSAGES.get(code, ERROR_MESSAGES["fetch_failed"])
 
 
-def evidence_for_claim(claim: str, source: dict) -> dict:
-    claim_terms = tokens(claim)
-    source_terms = tokens(source.get("text", ""))
-    overlap = claim_terms & source_terms
-    coverage = len(overlap) / max(1, len(claim_terms))
-    lowered = source.get("text", "").lower()
-    negated = any(marker in lowered for marker in ("not true", "false claim", "denied", "no evidence that"))
-    if coverage >= 0.60 and not negated:
-        verdict = "supports"
-    elif negated and coverage >= 0.35:
-        verdict = "contradicts"
-    else:
-        verdict = "unclear"
-    words = claim.split()
-    anchor = " ".join(words[: min(8, len(words))]).lower()
-    position = lowered.find(anchor) if anchor else -1
-    if position < 0 and overlap:
-        position = min((lowered.find(term) for term in overlap if lowered.find(term) >= 0), default=0)
-    snippet = source.get("text", "")[max(0, position - 140): position + 360].strip() if source.get("text") else ""
-    return {
-        "url": source["url"],
-        "title": source.get("title", ""),
-        "verdict": verdict,
-        "matched_terms": sorted(overlap),
-        "coverage": round(coverage, 3),
-        "quote": snippet[:500],
-        "retrieved_at": source.get("retrieved_at"),
-    }
-
-
 POOL = ThreadPoolExecutor(max_workers=MAX_FETCH_THREADS, thread_name_prefix="source")
 
 
@@ -464,6 +602,9 @@ def verify(payload: dict, deadline_seconds: float | None = None) -> dict:
         raise RequestError("JSON object required")
     claim = payload.get("claim")
     sources = payload.get("sources")
+    issuer_domains = payload.get("issuer_domains")
+    if issuer_domains is not None and (not isinstance(issuer_domains, list) or not all(isinstance(x, str) and x.strip() for x in issuer_domains)):
+        raise RequestError("issuer_domains must be an array of domain strings")
     if not isinstance(claim, str) or not claim.strip() or len(claim) > 1000:
         raise RequestError("claim must be a non-empty string of at most 1000 characters")
     if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_URLS:
@@ -511,12 +652,14 @@ def verify(payload: dict, deadline_seconds: float | None = None) -> dict:
     results, errors = [], []
     for url in urls:  # keep the caller's order
         if url in fetched:
-            results.append(evidence_for_claim(claim, fetched[url]))
+            results.append(evidence_for_claim(claim, fetched[url], issuer_domains))
         else:
             code, message = error_info(failures[url])
             errors.append({"url": url, "code": code, "error": message})
-    supports = sum(item["verdict"] == "supports" for item in results)
-    contradicts = sum(item["verdict"] == "contradicts" for item in results)
+    tier1 = [item for item in results if item["source_tier"] == 1]
+    deciding = tier1 or [item for item in results if item["source_tier"] == 2] or results
+    supports = sum(item["verdict"] == "supports" for item in deciding)
+    contradicts = sum(item["verdict"] == "contradicts" for item in deciding)
     if supports and contradicts:
         verdict = "partially_supported"
     elif supports:
@@ -525,7 +668,9 @@ def verify(payload: dict, deadline_seconds: float | None = None) -> dict:
         verdict = "contradicted"
     else:
         verdict = "insufficient_evidence"
-    confidence = round(min(0.99, max(0.05, (supports + contradicts) / max(1, len(results)) * 0.8)), 2)
+    basis = "primary" if tier1 else ("secondary" if any(x["source_tier"] == 2 for x in results) else "other")
+    conflicts = [{"url": item["url"], "verdict": item["verdict"], "source_tier": item["source_tier"]} for item in results if item not in deciding and item["verdict"] in {"supports", "contradicts"}]
+    confidence = round(min(0.99, max(0.05, (supports + contradicts) / max(1, len(deciding)) * (0.9 if tier1 else 0.75 if basis == "secondary" else 0.6))), 2)
     return {
         "service": "SourceProof",
         "version": VERSION,
@@ -535,7 +680,10 @@ def verify(payload: dict, deadline_seconds: float | None = None) -> dict:
         "evidence": results,
         "source_errors": errors,
         "retrieved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "method": "keyword support: the share of the claim\u2019s words found in each source, with citation snippets; this does not establish that a claim is true",
+        "primary_sources": len(tier1),
+        "verdict_basis": basis,
+        "conflicts": conflicts,
+        "method": "deterministic sentence-level semantic matching with hard-term, local contradiction, and source-authority checks; this does not establish that a claim is true",
     }
 
 
